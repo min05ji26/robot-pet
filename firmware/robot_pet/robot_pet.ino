@@ -52,6 +52,16 @@ bool safeStopped = false;     // 안전 정지 중: 0x06(모터) 무시, 0x01로
 const uint8_t NEAR_STOP_CM = 10;
 bool nearSent = false;        // 가까이 있는 동안 0x86은 한 번만 (10cm보다 멀어지면 다시 보낼 수 있음)
 
+// 저전압 정지: 6.6V 이하가 3번(3초) 이어지면 모터를 멈추고 0x86(원인 3)
+//   - 모터가 출발할 때 전압이 잠깐 떨어지는 건 3번 연속 조건으로 무시
+//   - 3.0V 미만은 배터리 없이 USB로만 켠 것으로 보고 무시 (USB 시험 때 멈추지 않게)
+//   - 한 번 걸리면 0x01 대기·복귀로도 안 풀림 (배터리 갈고 아두이노 리셋)
+const uint8_t LOW_BATT_X10 = 66;     // 6.6V
+const uint8_t NO_BATT_X10 = 30;      // 3.0V 미만 = 배터리 안 꽂힘
+const uint8_t LOW_BATT_COUNT = 3;
+uint8_t lowBattCount = 0;
+bool lowBattery = false;
+
 // 센서 핀 (HW 배선 기준)
 const uint8_t TRIG_PIN = 10, ECHO_PIN = 11;  // 초음파 HC-SR04
 const uint8_t BATT_PIN = A1;                 // 배터리 분압(10kΩ×2)
@@ -244,7 +254,7 @@ void handleCommand(uint8_t cmd, uint8_t d1, uint8_t d2) {
     case CMD_STATE:  // 0x01 상태 변경: D1 = 상태 번호(0~5), 표정도 같은 번호로
       if (d1 > ST_RETURN) return;  // 없는 상태 번호는 무시
       currentState = d1;
-      if (d1 == ST_IDLE || d1 == ST_RETURN) safeStopped = false;  // 대기·복귀를 받으면 안전 정지 풀림
+      if ((d1 == ST_IDLE || d1 == ST_RETURN) && !lowBattery) safeStopped = false;  // 대기·복귀를 받으면 안전 정지 풀림 (저전압은 안 풀림)
       drawFace(d1);
       break;
     case CMD_SERVO:  // 0x02 서보: D1 = 채널(0~2), D2 = 각도(0~180)
@@ -320,6 +330,21 @@ void checkNear(uint8_t cm) {
   }
 }
 
+// 6.6V 이하가 3번 이어지면 모터를 멈추고 0x86(원인 3 저전압)을 한 번 보낸다
+void checkBattery(uint8_t vX10) {
+  if (lowBattery) return;
+  if (vX10 < NO_BATT_X10 || vX10 > LOW_BATT_X10) {  // USB만 연결됐거나 전압 충분
+    lowBattCount = 0;
+    return;
+  }
+  if (++lowBattCount < LOW_BATT_COUNT) return;
+  stopMotor();
+  setMotorRunning(false);
+  safeStopped = true;
+  lowBattery = true;
+  sendPacket(RSP_SAFE_STOP, STOP_LOW_BATTERY, 0);
+}
+
 // 정해진 시간마다 센서 값을 LabVIEW로 보낸다 (delay 없이 millis로 재서 패킷 받기를 막지 않음)
 void periodicTasks(unsigned long now) {
   if (now - lastDistMs >= DIST_PERIOD_MS) {
@@ -330,7 +355,9 @@ void periodicTasks(unsigned long now) {
   }
   if (now - lastBattMs >= BATT_PERIOD_MS) {
     lastBattMs = now;
-    sendPacket(RSP_BATTERY, readBatteryX10(), 0);   // 0x83: D1 = 전압 × 10
+    uint8_t v = readBatteryX10();
+    sendPacket(RSP_BATTERY, v, 0);   // 0x83: D1 = 전압 × 10
+    checkBattery(v);
   }
 }
 
