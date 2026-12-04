@@ -8,5 +8,5 @@
 | `labview/` | LabVIEW `.vi` 파일과 구현 가이드 |
 | `docs/` | 통신 규칙 표 등 문서 |
 
-- 통신 규칙: [docs/protocol.md](docs/protocol.md) (변경 시 HW·SW 둘 다 합의)
+- 통신 규칙: [docs/통신프로토콜.md](docs/통신프로토콜.md) (변경 시 HW·SW 둘 다 합의)
 - HW 담당은 최신 코드를 받아 업로드만 한다.

@@ -1,4 +1,4 @@
-// 통신 규칙 (docs/protocol.md와 항상 같게 유지)
+// 통신 규칙 (docs/통신프로토콜.md와 항상 같게 유지)
 #pragma once
 #include <Arduino.h>
 
