@@ -178,3 +178,25 @@ next_state 다음 상태 ──→ f
 > - 5-3: subVI의 거리 cm이 Control이라 main에서 "right shift register to an input of SubVI" → Change to Indicator. 저장 안 하고 올려서 소연 쪽 에러 → 49080b5
 > - 5-6: 받은 패킷이 `0246 4600 8C03` → packet_view CMD에 D1 선이 연결됨 → 고침
 > - 실제 바퀴·0x84·거리·배터리 값은 아두이노 연결 후 확인 (소연)
+
+---
+
+## 🛠 트러블슈팅
+
+| 날짜 | 문제 | 원인 | 해결 |
+|---|---|---|---|
+| 11/16 | (소연 USB 시험) 서보 보내기를 눌러도 서보가 안 움직임 | LabVIEW는 `0202 00B4 B603`을 정상 전송 — Probe로는 빨리 지나가 안 보였음 | VISA Write 앞에 **보내는 패킷** Hex 표시 추가로 확인, 아두이노 쪽 재시험 필요 |
+| 11/16 | (소연 USB 시험) 박수 반응이 2초 늦음 | packet_receive가 한 바퀴에 패킷 1개만 해석 → 0x82·0x83이 밀림 | 루프 Wait 100 → **20ms**, 하트비트 i mod 2 → **10** (0.2초 유지) (ebda793) |
+| 11/16 | (소연 USB 시험) 가끔 박수 없이 트리거감지 | 배터리(A1)를 읽은 직후 마이크(A0)를 읽으면 ADC에 앞의 값이 남아 값이 튐 | 배터리 읽은 뒤 A0를 한 번 읽고 버림 (dd83135) |
+| 11/24 | robot_pet.ino 컴파일 오류 `Adafruit_PWMServoDriver.h: No such file` | 서보 드라이버 라이브러리 미설치 | Library Manager에서 **Adafruit PWM Servo Driver Library** 설치 |
+| 12/01 | next_state.vi 실행 화살표가 깨짐 | 연결 안 된 Select가 하나 남아 있었음 | 남은 Select 삭제 |
+| 12/01 | next_state 탐색이동에서 숫자 선을 Select s에 연결하면 끊김 | Select s에는 참/거짓만 들어감 | **Greater Or Equal?**로 비교한 결과를 s에 연결, 경과·무반응은 U8 → **U32** |
+| 12/01 | 무반응ms가 진짜 아두이노 박수에는 안 0이 됨 | 무반응ms Select s가 **박수 보내기 버튼**에 직접 연결됨 | signals의 **박수** 출력으로 바꿈 (버튼은 가짜 패킷만 넣음) |
+| 12/04 | next_state 회피에서 0.5초 만에 탐색으로 돌아감 | Greater Or Equal? 입력이 거꾸로 (2000 ≥ 경과) | 위 = 경과ms, 아래 = 2000으로 다시 연결 |
+| 12/05 | 처음 상태를 탐색이동으로 두고 실행하면 바로 복귀 | 무반응ms 처음 값이 0 → (지금 시각 − 0)이 30초를 넘음 | 처음 값을 루프 바깥 **Tick Count**로 |
+| 12/05 | 비상 정지 버튼만 눌렀는데 안전정지 LED가 켜짐 | LED를 Or 출력에 연결함 | signals 안전정지 선에서 갈라 연결 |
+| 12/05 | main에서 sensor_values 거리 cm을 시프트 레지스터 ▲에 연결하면 `right shift register to an input of SubVI` 에러 | subVI 안의 거리 cm이 **Control**로 되어 있었음 | **Change to Indicator** |
+| 12/05 | 소연이 pull 받으니 거리 cm 선이 subVI 왼쪽에 붙어 "소스 없음" 에러 | Change to Indicator 후 subVI를 **저장하지 않고** 커밋함 | sensor_values 저장 후 다시 커밋 (49080b5) — 커밋 전 VI 창 제목에 `*`가 없는지 확인 |
+| 12/05 | 받은 패킷이 `0246 4600 8C03` (CMD 자리에 D1 값) | packet_view의 CMD 입력에 D1 선이 연결됨 | CMD 선으로 다시 연결 |
+| 12/05 | Make Current Value Default가 회색으로 막힘 | VI가 실행 중이었음 | 정지한 뒤 앞 패널 칸에서 오른쪽 클릭 |
+| 12/05 | View ▸ Tools Palette를 눌러도 창이 안 뜸 (Mac) | 팔레트 창이 화면 밖에 뜨거나 숨음 | 버튼 색은 오른쪽 클릭 ▸ Properties ▸ Appearance의 On/Off 색으로 바꿈 |
