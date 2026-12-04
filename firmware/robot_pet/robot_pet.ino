@@ -114,17 +114,52 @@ bool receivePacket(uint8_t &cmd, uint8_t &d1, uint8_t &d2) {
 Adafruit_PWMServoDriver pca = Adafruit_PWMServoDriver(0x40);
 const uint16_t SERVOMIN = 150, SERVOMAX = 600;
 
+// 부드럽게 움직이기: 0x02로 각도를 받으면 바로 확 가지 않고 SERVO_GLIDE_MS 동안 나눠서 간다
+//   천천히 출발 → 가운데서 빠르게 → 천천히 멈춤 (cos 곡선)
+//   LabVIEW가 0.3초마다 60 ↔ 120을 보내면 꼬리가 살랑살랑 사인파처럼 흔들린다
+const unsigned long SERVO_GLIDE_MS = 300;  // 한 번 움직이는 데 걸리는 시간
+const unsigned long SERVO_STEP_MS = 20;    // 20ms마다 각도 갱신 (서보 PWM 주기와 같음)
+uint8_t servoNow[3] = {90, 90, 90};        // 지금 서보에 준 각도
+uint8_t servoFrom[3], servoTo[3];          // 이번 움직임의 출발·도착 각도
+unsigned long servoStartMs[3];
+bool servoMoving[3] = {false, false, false};
+unsigned long lastServoStepMs = 0;
+
+void writeAngle(uint8_t ch, uint8_t angle) {
+  servoNow[ch] = angle;
+  pca.setPWM(ch, 0, map(angle, 0, 180, SERVOMIN, SERVOMAX));
+}
+
 void servoBegin() {
   pca.begin();
   pca.setPWMFreq(50);
-  for (uint8_t ch = 0; ch < 3; ch++) pca.setPWM(ch, 0, map(90, 0, 180, SERVOMIN, SERVOMAX));  // 시작은 가운데(90도)
+  for (uint8_t ch = 0; ch < 3; ch++) writeAngle(ch, 90);  // 시작은 가운데(90도)
 }
 
-
-
+// 목표 각도만 정한다. 실제 움직임은 loop()의 updateServos()가 한다
 void setAngle(uint8_t ch, uint8_t angle) {
   if (ch > 2) return;  // 서보는 채널 0~2만 사용
-  pca.setPWM(ch, 0, map(angle, 0, 180, SERVOMIN, SERVOMAX));
+  servoFrom[ch] = servoNow[ch];  // 움직이는 도중이면 지금 자리에서 다시 출발
+  servoTo[ch] = angle;
+  servoStartMs[ch] = millis();
+  servoMoving[ch] = true;
+}
+
+void updateServos(unsigned long now) {
+  if (now - lastServoStepMs < SERVO_STEP_MS) return;
+  lastServoStepMs = now;
+  for (uint8_t ch = 0; ch < 3; ch++) {
+    if (!servoMoving[ch]) continue;
+    unsigned long t = now - servoStartMs[ch];
+    if (t >= SERVO_GLIDE_MS) {  // 다 왔다
+      writeAngle(ch, servoTo[ch]);
+      servoMoving[ch] = false;
+      continue;
+    }
+    float k = (1.0 - cos(PI * t / SERVO_GLIDE_MS)) / 2.0;  // 0 → 1, 양 끝에서 느림
+    int diff = (int)servoTo[ch] - (int)servoFrom[ch];
+    writeAngle(ch, servoFrom[ch] + (int)lround(diff * k));
+  }
 }
 
 // 모터: firmware/tests/motor_functions (L298N, 초음파 쪽이 앞 기준으로 방향 확인 완료)
@@ -331,6 +366,7 @@ void loop() {
   periodicTasks(now);
   checkHeartbeat(now);
   updateFace(now);  // 표정 움직임 (깜빡임·잠·입 꼼지락)
+  updateServos(now);  // 서보를 목표 각도까지 부드럽게
   if (updateMelody(now)) {  // 멜로디가 끝나면 0x84 + 부저 소리 블랭킹 300ms
     sendPacket(RSP_DONE, CMD_MELODY, 0);
     blankUntil(now + BLANK_AFTER_MS);
