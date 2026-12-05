@@ -1,5 +1,5 @@
 // 펫로봇 펌웨어 (2단계부터 채워 나감)
-// - 통신 값은 docs/protocol.md(통신 규칙표 v1.0) 기준
+// - 통신 값은 docs/통신프로토콜.md(통신 규칙표 v1.0) 기준
 // - 통신 경로는 패킷 전용: 디버그 출력(Serial.print) 금지 (LabVIEW 수신이 깨짐)
 //
 // 진행 (노션 2단계 SW)
@@ -19,6 +19,7 @@
 #include "protocol.h"
 #include "face.h"  // 표정 drawFace() — 라이브러리 매니저에서 U8g2 설치 필요
 #include "melody.h"  // 멜로디 playMelody() — 부저 D12
+#include <Adafruit_PWMServoDriver.h>  // 서보 PCA9685 — 라이브러리 매니저에서 Adafruit PWM Servo Driver 설치 필요
 
 // 통신 경로 선택
 //   0 = USB 케이블 (Serial)          ← LabVIEW와 USB로 시험할 때
@@ -45,11 +46,21 @@ const unsigned long HEARTBEAT_TIMEOUT_MS = 1000;
 unsigned long lastHeartbeatMs = 0;  // 마지막 0x07 받은 시각
 bool heartbeatSeen = false;   // 첫 하트비트 전에는 끊김 판단 안 함
 bool commLostSent = false;    // 한 번 끊길 때 0x86은 한 번만 보냄
-bool safeStopped = false;     // 안전 정지 중: 0x06(모터) 무시, 0x01로 대기(0)·복귀(5)를 받으면 풀림
+bool safeStopped = false;     // 안전 정지 중: 0x06(모터) 무시, 0x01로 대기(0)·회피(4)·복귀(5)를 받으면 풀림
 
 // 근접 정지: 10cm 이하면 LabVIEW 판단 없이 바로 멈춤
 const uint8_t NEAR_STOP_CM = 10;
 bool nearSent = false;        // 가까이 있는 동안 0x86은 한 번만 (10cm보다 멀어지면 다시 보낼 수 있음)
+
+// 저전압 정지: 6.6V 이하가 3번(3초) 이어지면 모터를 멈추고 0x86(원인 3)
+//   - 모터가 출발할 때 전압이 잠깐 떨어지는 건 3번 연속 조건으로 무시
+//   - 3.0V 미만은 배터리 없이 USB로만 켠 것으로 보고 무시 (USB 시험 때 멈추지 않게)
+//   - 한 번 걸리면 0x01 대기·복귀로도 안 풀림 (배터리 갈고 아두이노 리셋)
+const uint8_t LOW_BATT_X10 = 66;     // 6.6V
+const uint8_t NO_BATT_X10 = 30;      // 3.0V 미만 = 배터리 안 꽂힘
+const uint8_t LOW_BATT_COUNT = 3;
+uint8_t lowBattCount = 0;
+bool lowBattery = false;
 
 // 센서 핀 (HW 배선 기준)
 const uint8_t TRIG_PIN = 10, ECHO_PIN = 11;  // 초음파 HC-SR04
@@ -107,14 +118,81 @@ bool receivePacket(uint8_t &cmd, uint8_t &d1, uint8_t &d2) {
   return false;
 }
 
-// ---- 부품 함수 자리 (HW 담당 코드를 가져와 채운다) ----
-// 지금은 비어 있어서 명령을 받아도 부품은 안 움직이고 0x84만 보낸다
-void setAngle(uint8_t ch, uint8_t angle) {}  // 서보: firmware/tests/servo_oled_test
-void forward(uint8_t spd) {}                 // 모터: firmware/tests/motor_functions
-void backward(uint8_t spd) {}
-void turnLeft(uint8_t spd) {}
-void turnRight(uint8_t spd) {}
-void stopMotor() {}
+// ---- 부품 함수 (HW 시험 코드에서 가져옴) ----
+
+// 서보: firmware/tests/servo_oled_test (PCA9685 0x40, 50Hz, SERVOMIN 150 / SERVOMAX 600)
+Adafruit_PWMServoDriver pca = Adafruit_PWMServoDriver(0x40);
+const uint16_t SERVOMIN = 150, SERVOMAX = 600;
+
+// 부드럽게 움직이기: 0x02로 각도를 받으면 바로 확 가지 않고 SERVO_GLIDE_MS 동안 나눠서 간다
+//   천천히 출발 → 가운데서 빠르게 → 천천히 멈춤 (cos 곡선)
+//   LabVIEW가 0.3초마다 60 ↔ 120을 보내면 꼬리가 살랑살랑 사인파처럼 흔들린다
+const unsigned long SERVO_GLIDE_MS = 300;  // 한 번 움직이는 데 걸리는 시간
+const unsigned long SERVO_STEP_MS = 20;    // 20ms마다 각도 갱신 (서보 PWM 주기와 같음)
+uint8_t servoNow[3] = {90, 90, 90};        // 지금 서보에 준 각도
+uint8_t servoFrom[3], servoTo[3];          // 이번 움직임의 출발·도착 각도
+unsigned long servoStartMs[3];
+bool servoMoving[3] = {false, false, false};
+unsigned long lastServoStepMs = 0;
+
+void writeAngle(uint8_t ch, uint8_t angle) {
+  servoNow[ch] = angle;
+  pca.setPWM(ch, 0, map(angle, 0, 180, SERVOMIN, SERVOMAX));
+}
+
+void servoBegin() {
+  pca.begin();
+  pca.setPWMFreq(50);
+  for (uint8_t ch = 0; ch < 3; ch++) writeAngle(ch, 90);  // 시작은 가운데(90도)
+}
+
+// 목표 각도만 정한다. 실제 움직임은 loop()의 updateServos()가 한다
+void setAngle(uint8_t ch, uint8_t angle) {
+  if (ch > 2) return;  // 서보는 채널 0~2만 사용
+  servoFrom[ch] = servoNow[ch];  // 움직이는 도중이면 지금 자리에서 다시 출발
+  servoTo[ch] = angle;
+  servoStartMs[ch] = millis();
+  servoMoving[ch] = true;
+}
+
+void updateServos(unsigned long now) {
+  if (now - lastServoStepMs < SERVO_STEP_MS) return;
+  lastServoStepMs = now;
+  for (uint8_t ch = 0; ch < 3; ch++) {
+    if (!servoMoving[ch]) continue;
+    unsigned long t = now - servoStartMs[ch];
+    if (t >= SERVO_GLIDE_MS) {  // 다 왔다
+      writeAngle(ch, servoTo[ch]);
+      servoMoving[ch] = false;
+      continue;
+    }
+    float k = (1.0 - cos(PI * t / SERVO_GLIDE_MS)) / 2.0;  // 0 → 1, 양 끝에서 느림
+    int diff = (int)servoTo[ch] - (int)servoFrom[ch];
+    writeAngle(ch, servoFrom[ch] + (int)lround(diff * k));
+  }
+}
+
+// 모터: firmware/tests/motor_functions (L298N, 초음파 쪽이 앞 기준으로 방향 확인 완료)
+//   IN1~4 → D2/D3/D4/D7, ENA/ENB → D5/D6 (Timer0 PWM이라 AltSoftSerial·tone과 안 겹침)
+const uint8_t ENA = 5, IN1 = 2, IN2 = 3;
+const uint8_t ENB = 6, IN3 = 4, IN4 = 7;
+
+void motorBegin() {
+  pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(ENB, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+}
+
+void motor(uint8_t a1, uint8_t a2, uint8_t b1, uint8_t b2, uint8_t spd) {
+  digitalWrite(IN1, a1); digitalWrite(IN2, a2);
+  digitalWrite(IN3, b1); digitalWrite(IN4, b2);
+  analogWrite(ENA, spd); analogWrite(ENB, spd);
+}
+
+void forward(uint8_t spd)   { motor(1, 0, 1, 0, spd); }
+void backward(uint8_t spd)  { motor(0, 1, 0, 1, spd); }
+void turnLeft(uint8_t spd)  { motor(1, 0, 0, 1, spd); }
+void turnRight(uint8_t spd) { motor(0, 1, 1, 0, spd); }
+void stopMotor()            { motor(0, 0, 0, 0, 0); }
 
 // ---- 박수 감지 + 자체 소음 블랭킹 ----
 // 박수: 50ms 동안 마이크 최댓값−최솟값이 임계값(200)을 넘으면 0x81 (HW mic_test 측정 방식)
@@ -176,7 +254,9 @@ void handleCommand(uint8_t cmd, uint8_t d1, uint8_t d2) {
     case CMD_STATE:  // 0x01 상태 변경: D1 = 상태 번호(0~5), 표정도 같은 번호로
       if (d1 > ST_RETURN) return;  // 없는 상태 번호는 무시
       currentState = d1;
-      if (d1 == ST_IDLE || d1 == ST_RETURN) safeStopped = false;  // 대기·복귀를 받으면 안전 정지 풀림
+      // 대기·복귀를 받으면 안전 정지 풀림 (저전압은 안 풀림)
+      // 회피도 풀림: 10cm 근접 정지 뒤 LabVIEW가 회피(후진 → 우회전)로 빠져나가게 (12/05 벽에 다시 부딪힌 문제)
+      if ((d1 == ST_IDLE || d1 == ST_AVOID || d1 == ST_RETURN) && !lowBattery) safeStopped = false;
       drawFace(d1);
       break;
     case CMD_SERVO:  // 0x02 서보: D1 = 채널(0~2), D2 = 각도(0~180)
@@ -232,6 +312,9 @@ uint8_t readDistanceCm() {
 // 배터리 전압 × 10 (예: 8.4V → 84). 분압이라 측정값 × 2
 uint8_t readBatteryX10() {
   unsigned long raw = analogRead(BATT_PIN);
+  // A1(약 4.2V)을 읽은 직후 A0를 읽으면 ADC에 앞의 값이 남아 마이크 값이 튄다
+  // → 가짜 박수(0x81)가 나와서, 마이크를 한 번 읽고 버린다 (11/16 소연 USB 시험에서 발견)
+  analogRead(MIC_PIN);
   return (raw * 100 + 511) / 1023;  // raw × 5 ÷ 1023 × 2 × 10, 반올림
 }
 
@@ -249,6 +332,21 @@ void checkNear(uint8_t cm) {
   }
 }
 
+// 6.6V 이하가 3번 이어지면 모터를 멈추고 0x86(원인 3 저전압)을 한 번 보낸다
+void checkBattery(uint8_t vX10) {
+  if (lowBattery) return;
+  if (vX10 < NO_BATT_X10 || vX10 > LOW_BATT_X10) {  // USB만 연결됐거나 전압 충분
+    lowBattCount = 0;
+    return;
+  }
+  if (++lowBattCount < LOW_BATT_COUNT) return;
+  stopMotor();
+  setMotorRunning(false);
+  safeStopped = true;
+  lowBattery = true;
+  sendPacket(RSP_SAFE_STOP, STOP_LOW_BATTERY, 0);
+}
+
 // 정해진 시간마다 센서 값을 LabVIEW로 보낸다 (delay 없이 millis로 재서 패킷 받기를 막지 않음)
 void periodicTasks(unsigned long now) {
   if (now - lastDistMs >= DIST_PERIOD_MS) {
@@ -259,7 +357,9 @@ void periodicTasks(unsigned long now) {
   }
   if (now - lastBattMs >= BATT_PERIOD_MS) {
     lastBattMs = now;
-    sendPacket(RSP_BATTERY, readBatteryX10(), 0);   // 0x83: D1 = 전압 × 10
+    uint8_t v = readBatteryX10();
+    sendPacket(RSP_BATTERY, v, 0);   // 0x83: D1 = 전압 × 10
+    checkBattery(v);
   }
 }
 
@@ -277,7 +377,10 @@ void checkHeartbeat(unsigned long now) {
 
 void setup() {
   LINK.begin(BAUD);
+  motorBegin();
+  stopMotor();        // 켜자마자 바퀴가 돌지 않게
   faceBegin();
+  servoBegin();       // faceBegin() 다음: 같은 I2C(A4/A5)를 OLED와 나눠 씀
   drawFace(ST_IDLE);  // 전원 켜면 대기(감은 눈)
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
@@ -292,6 +395,7 @@ void loop() {
   periodicTasks(now);
   checkHeartbeat(now);
   updateFace(now);  // 표정 움직임 (깜빡임·잠·입 꼼지락)
+  updateServos(now);  // 서보를 목표 각도까지 부드럽게
   if (updateMelody(now)) {  // 멜로디가 끝나면 0x84 + 부저 소리 블랭킹 300ms
     sendPacket(RSP_DONE, CMD_MELODY, 0);
     blankUntil(now + BLANK_AFTER_MS);
