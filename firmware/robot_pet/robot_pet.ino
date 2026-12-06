@@ -46,7 +46,7 @@ const unsigned long HEARTBEAT_TIMEOUT_MS = 1000;
 unsigned long lastHeartbeatMs = 0;  // 마지막 0x07 받은 시각
 bool heartbeatSeen = false;   // 첫 하트비트 전에는 끊김 판단 안 함
 bool commLostSent = false;    // 한 번 끊길 때 0x86은 한 번만 보냄
-bool safeStopped = false;     // 안전 정지 중: 0x06(모터) 무시, 0x01로 대기(0)·복귀(5)를 받으면 풀림
+bool safeStopped = false;     // 안전 정지 중: 0x06(모터) 무시, 0x01로 대기(0)·회피(4)·복귀(5)를 받으면 풀림
 
 // 근접 정지: 10cm 이하면 LabVIEW 판단 없이 바로 멈춤
 const uint8_t NEAR_STOP_CM = 10;
@@ -254,7 +254,9 @@ void handleCommand(uint8_t cmd, uint8_t d1, uint8_t d2) {
     case CMD_STATE:  // 0x01 상태 변경: D1 = 상태 번호(0~5), 표정도 같은 번호로
       if (d1 > ST_RETURN) return;  // 없는 상태 번호는 무시
       currentState = d1;
-      if ((d1 == ST_IDLE || d1 == ST_RETURN) && !lowBattery) safeStopped = false;  // 대기·복귀를 받으면 안전 정지 풀림 (저전압은 안 풀림)
+      // 대기·복귀를 받으면 안전 정지 풀림 (저전압은 안 풀림)
+      // 회피도 풀림: 10cm 근접 정지 뒤 LabVIEW가 회피(후진 → 우회전)로 빠져나가게 (12/05 벽에 다시 부딪힌 문제)
+      if ((d1 == ST_IDLE || d1 == ST_AVOID || d1 == ST_RETURN) && !lowBattery) safeStopped = false;
       drawFace(d1);
       break;
     case CMD_SERVO:  // 0x02 서보: D1 = 채널(0~2), D2 = 각도(0~180)
